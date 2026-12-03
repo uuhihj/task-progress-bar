@@ -214,5 +214,35 @@ check("T13 显示卡住了和原因", el._innerHTML.indexOf("卡住了") >= 0 &&
 check("T13 不显示成已结束", el._innerHTML.indexOf("✅") < 0, el._innerHTML.slice(0, 160))
 check("T13 进度条转橙色", el._innerHTML.indexOf("#e6a23c") >= 0, el._innerHTML.slice(0, 200))
 
+// T14: 多个主任务时，任务列表默认收起成「N 个任务 ▸」——避免标签横排把面板撑到半屏宽
+const multiPayload = () => ({
+  ok: true,
+  task: task({ id: "session-m1", task: "第一个任务" }),
+  tasks: [
+    task({ id: "session-m1", task: "第一个任务", updatedAt: now }),
+    task({ id: "session-m2", task: "第二个任务", updatedAt: now - 100 }),
+    task({ id: "session-m3", task: "第三个任务", updatedAt: now - 200 }),
+  ],
+  live: { status: "running", steps: 3, startAt: now - 60000, lastActivityAt: now },
+  activeCount: 3,
+})
+fetchQueue = [multiPayload()]
+el = applyFresh()
+await tick()
+check("T14 多任务默认收起成「N 个任务」", el._innerHTML.indexOf("3 个任务 ▸") >= 0, el._innerHTML.slice(0, 300))
+check("T14 收起时不渲染其它任务标签", el._innerHTML.indexOf('data-task-id="session-m2"') < 0, el._innerHTML.slice(0, 300))
+
+// T15: 点「N 个任务 ▸」才展开完整列表
+fetchQueue = [multiPayload()]
+el.listeners.click({ target: target("dpg-tabs-toggle", null) })
+await tick()
+check("T15 展开后显示任务标签", el._innerHTML.indexOf('data-task-id="session-m2"') >= 0, el._innerHTML.slice(0, 400))
+check("T15 展开后有收起按钮", el._innerHTML.indexOf("收起 ▴") >= 0, el._innerHTML.slice(0, 400))
+
+// T16: 再点「收起 ▴」回到折叠态
+el.listeners.click({ target: target("dpg-tabs-toggle", null) })
+await tick()
+check("T16 再点回到折叠态", el._innerHTML.indexOf("3 个任务 ▸") >= 0 && el._innerHTML.indexOf('data-task-id="session-m2"') < 0, el._innerHTML.slice(0, 300))
+
 console.log('\n结果: ' + pass + ' 通过 / ' + fail + ' 失败')
 process.exit(fail > 0 ? 1 : 0)
