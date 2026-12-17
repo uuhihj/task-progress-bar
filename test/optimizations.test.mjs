@@ -12,11 +12,15 @@ const PROG = path.join(HOME, 'dsh-progress.json')
 const mod = await import(new URL('../lib/index.js', import.meta.url).href)
 const listeners = {}
 const routes = []
+const originalInterval = global.setInterval
+let sweep
+global.setInterval = (fn) => { sweep = fn; return 1 }
 mod.apply({
   webServer: { register: (r) => { routes.push(r); return () => {} } },
   on: (n, cb) => { listeners[n] = cb; return () => {} },
   effect: () => () => {},
 }, { maxTasks: 3, protocolHint: false })
+global.setInterval = originalInterval
 
 let pass = 0, fail = 0
 const check = (n, c, d) => { if (c) { pass++; console.log('OK   ' + n) } else { fail++; console.log('FAIL ' + n + ' | ' + JSON.stringify(d)) } }
@@ -166,6 +170,90 @@ s = await status()
 const bomTask = s.tasks.find((x) => x.task === "带BOM的任务")
 check("带 BOM 的进度文件仍能读到", !!bomTask, s.tasks.map((x) => x.task))
 check("BOM 文件里的字段解析正确", bomTask && bomTask.pct === 30 && bomTask.status === "running", bomTask && { p: bomTask.pct, s: bomTask.status })
+
+// 15) 另一个窗口在工作时，过期上报仍应停表；同一轮不能被读成两个不同的快照。
+const oldReport = { task: '暂停的验片', session: 'movie', stages: ['验片'], current: 0, pct: 83,
+  status: 'running', startedAt: Date.now() - 75000000, updatedAt: Date.now() - 71000000, etaMin: 2 }
+fs.mkdirSync(PDIR)
+const movie = path.join(PDIR, 'movie.json')
+fs.writeFileSync(movie, JSON.stringify(oldReport))
+fs.unlinkSync(PROG)
+mk('other', 5)
+const readDir = fs.readdirSync
+let scans = 0
+try {
+  fs.readdirSync = (dir, ...args) => { if (dir === PDIR) scans++; return readDir(dir, ...args) }
+  s = await status()
+} finally { fs.readdirSync = readDir }
+const paused = s.tasks.find((t) => t.id === 'file:movie')
+check('其他会话不能给暂停记录续时', paused?.staleReport && !paused.etaAnchorAt, paused)
+check('旧上报不抢正在工作的窗口', s.task?.id === 'other', s.task?.id)
+check('一次状态请求只扫描一次进度目录', scans === 1, scans)
+check('主卡和列表中的同一条 ETA 一致', s.tasks.find(t => t.id === s.task?.id)?.etaAnchorMin === s.task?.etaAnchorMin)
+
+// 16) 原会话再次开始，上轮上报不能偷换新任务；明确中止后旧文件也不能复活。
+ev('other', 'turn/end', { reason: { kind: 'completed' } })
+mk('movie', 6)
+s = await status()
+check('同会话新一轮不继承旧验片进度', s.task?.id === 'movie' && s.task.auto && s.task.task !== oldReport.task, s.task)
+const runStart = s.task.startedAt
+const report = { ...oldReport, startedAt: runStart, updatedAt: Date.now(), status: 'blocked', issue: '等确认' }
+fs.writeFileSync(movie, JSON.stringify(report))
+s = await status()
+check('活跃会话合并等确认时去除自动倒计时', s.task?.status === 'blocked' && !s.task.etaAnchorAt, s.task)
+fs.writeFileSync(movie, JSON.stringify({ ...report, status: 'running', updatedAt: Date.now() }))
+ev('movie', 'turn/end', { reason: { kind: 'aborted', reason: { kind: 'user' } } })
+s = await status()
+check('用户中止后残留 running 不再成为独立任务', !s.tasks.length, s.tasks)
+check('中止不能标成成功，终态保留原任务身份', s.task?.status === 'cancelled' && s.task.id === 'movie' && s.task.startedAt === runStart, s.task)
+
+// 17) 已损坏的文件不能靠其他文件的成功读取无限续期。
+const clock = Date.now
+const t0 = clock()
+Date.now = () => t0
+try {
+  const bad = path.join(PDIR, 'zz-bad.json')
+  fs.writeFileSync(bad, JSON.stringify({ ...report, session: 'zz-bad' }))
+  await status()
+  fs.writeFileSync(bad, '{')
+  Date.now = () => t0 + 3000
+  s = await status()
+  check('半写入保护按文件独立过期', !s.tasks.some(t => t.id === 'file:zz-bad'), s.tasks)
+  ev('movie', 'turn/start', { turn: 3 })
+  fs.writeFileSync(movie, JSON.stringify({ ...report, startedAt: Date.now(), updatedAt: Date.now() }))
+  Date.now = () => t0 + 63000
+  ev('movie', 'step/start')
+  s = await status()
+  check('活动时间更新不推动等待中的真实时钟', s.task.reportedAt === t0 + 3000 && s.task.updatedAt === t0 + 63000, s.task)
+  fs.writeFileSync(movie, JSON.stringify({ ...report, startedAt: t0 + 5000, updatedAt: t0 + 5000 }))
+  s = await status()
+  check('同一轮保留会话及上报两个开工时间用于重启后识别', s.task.startedAt === t0 + 3000 && s.task.reportedStart === t0 + 5000)
+  const missing = path.join(PDIR, 'missing-start.json')
+  fs.writeFileSync(missing, JSON.stringify({ task: '独立进度', stages: [], status: 'running', updatedAt: Date.now() }))
+  const initial = (await status()).tasks.find(t => t.id === 'file:missing-start')
+  Date.now = () => t0 + 65000
+  const later = (await status()).tasks.find(t => t.id === 'file:missing-start')
+  check('开始时间缺失的独立记录不会每秒变成新一轮', initial && later && initial.startedAt === later.startedAt)
+  fs.unlinkSync(missing)
+  ev('movie', 'turn/end', { reason: { kind: 'blocked' } })
+  s = await status()
+  check('回合受阻保留等待原因，不显示成用户取消', s.task?.status === 'blocked' && s.task.issue === '等确认', s.task)
+  ev('movie', 'turn/start', { turn: 4 })
+  ev('movie', 'turn/end', { reason: { kind: 'interrupted' } })
+  check('意外中断与用户取消分开显示', (await status()).task?.status === 'interrupted')
+  ev('movie', 'turn/start', { turn: 5 })
+  const renderStart = Date.now()
+  fs.writeFileSync(movie, JSON.stringify({ ...report, status: 'running', etaMin: 40, startedAt: renderStart, updatedAt: renderStart }))
+  Date.now = () => renderStart + 11 * 60000
+  sweep?.()
+  s = await status()
+  check('预计 40 分钟的长渲染静默 11 分钟仍显示原进度', s.task?.id === 'movie' && s.task.status === 'running' && s.task.pct === 83, s.task)
+  fs.writeFileSync(movie, JSON.stringify({ ...report, startedAt: renderStart, updatedAt: Date.now() }))
+  Date.now = () => renderStart + 26 * 60000
+  sweep?.()
+  s = await status()
+  check('明确等待确认不能被十分钟静默误判为中断', s.task?.status === 'blocked' && s.task.issue === '等确认', s.task)
+} finally { Date.now = clock }
 
 try { fs.rmSync(HOME, { recursive: true, force: true }) } catch (e) {}
 console.log('\n结果: ' + pass + ' 通过 / ' + fail + ' 失败')

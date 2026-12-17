@@ -46,7 +46,8 @@ global.fetch = async () => {
   if (resp === undefined) return { json: async () => ({ ok: false, task: null, live: {} }) }
   return { json: async () => resp }
 }
-global.setInterval = () => 1
+let poll
+global.setInterval = (fn) => { poll = fn; return 1 }
 global.clearInterval = () => {}
 
 let spec = null
@@ -243,6 +244,73 @@ check("T15 展开后有收起按钮", el._innerHTML.indexOf("收起 ▴") >= 0, 
 el.listeners.click({ target: target("dpg-tabs-toggle", null) })
 await tick()
 check("T16 再点回到折叠态", el._innerHTML.indexOf("3 个任务 ▸") >= 0 && el._innerHTML.indexOf('data-task-id="session-m2"') < 0, el._innerHTML.slice(0, 300))
+
+// 关闭只针对当前这轮；锁定、轮询、刷新、终态都不能把它带回来。
+const click = (cls, id = null) => el.listeners.click({ target: target(cls, id) })
+async function refresh(data) { fetchQueue = [data]; poll(); await tick() }
+const one = (t) => ({ ...multiPayload(), task: t, tasks: [t], activeCount: 1 })
+const multi = multiPayload()
+const third = multi.tasks[2]
+click('dpg-tabs-toggle')
+click('dpg-tab', third.id)
+check('T17 锁定第三条后有独立的单条关闭入口', el.innerHTML.includes('关闭此条') && el.innerHTML.includes('第三个任务'))
+click('dpg-btn dpg-dismiss')
+const thirdVisible = () => el.innerHTML.includes('data-task-id="session-m3"') || el.innerHTML.includes('dpg-task">第三个任务')
+check('T17 关闭锁定项立即切回其它任务并解锁', el.innerHTML.includes('dpg-task">第一个任务') && !thirdVisible() && !storage['dsh-progress-pinned'], el.innerHTML)
+await refresh({ ...multi, task: third })
+check('T18 服务端仍推荐被关闭项也不反弹', !thirdVisible() && el.innerHTML.includes('data-task-id="session-m2"'), el.innerHTML)
+fetchQueue = [one({ ...third, updatedAt: now + 500, pct: 72 })]
+el = applyFresh()
+await tick()
+check('T19 刷新后仅剩已关项，退到小点，不冒出工作中', el.className.includes('dpg-idle') && !el.innerHTML.includes('工作中'))
+click('dpg-idle-dot')
+check('T20 空闲小点能找到误关恢复入口', el.innerHTML.includes('撤销关闭'))
+click('dpg-btn dpg-undo')
+check('T20 撤销后回到原任务', el.innerHTML.includes('第三个任务'))
+click('dpg-btn dpg-dismiss')
+await refresh({ ...multi, task: { ...third, status: 'done', endedAt: now }, tasks: [] })
+check('T21 同一轮完成后不再弹出已结束', el.className.includes('dpg-idle'))
+await refresh(one({ ...third, task: '新一轮验片', startedAt: now + 1000, updatedAt: now + 1000 }))
+check('T22 同会话新任务照常出现', el.innerHTML.includes('新一轮验片'))
+const old = task({ id: 'file:old', task: '隔夜验片', status: 'running', auto: false, startedAt: now - 75000000, updatedAt: now - 71000000, staleReport: true, staleMin: 1183 })
+storage['dsh-progress-pinned'] = old.id
+fetchQueue = [{ ...multi, task: old, tasks: [...multi.tasks, old] }]
+el = applyFresh()
+await tick()
+check('T23 隔夜记录即使锁定也不会盖住新任务', el.innerHTML.includes('第一个任务') && !el.innerHTML.includes('隔夜验片') && !storage['dsh-progress-pinned'])
+await refresh(one({ ...old, updatedAt: now - 420000, staleMin: 7 }))
+check('T24 中断保留阶段，但停止倒计时', el.innerHTML.includes('真实进度已中断') && !/预计还需|已超预估/.test(el.innerHTML))
+await refresh(one({ ...multi.tasks[0], status: 'blocked', issue: '等你确认' }))
+check('T25 等确认不显示剩余时间', el.innerHTML.includes('等你确认') && !/预计还需|已超预估/.test(el.innerHTML))
+
+// 在相同任务、相同阶段数、相同状态下走局部更新路径。
+const originalNow = Date.now
+const waiting = { ...multi.tasks[0], auto: false, startedAt: now - 120000, updatedAt: now - 60000, status: 'blocked', issue: '选择版本' }
+try {
+  Date.now = () => now
+  await refresh(one(waiting))
+  check('T26 等待时已用时间停在最后上报', el.innerHTML.includes('已用 1 分 0 秒'))
+  const nodes = { '.dpg-fill': { style: {} }, '.dpg-pct': {}, '.dpg-meta': {} }
+  el.querySelector = selector => nodes[selector] || null
+  await refresh(one({ ...waiting, issue: '选择路径' }))
+  check('T27 同一任务更新等待原因', el.innerHTML.includes('选择路径') && !el.innerHTML.includes('选择版本'))
+  await refresh(one(multi.tasks[0]))
+  await refresh(one({ ...multi.tasks[0], current: 1, action: '检查输出文件' }))
+  check('T28 同一任务更新真实动作与阶段', el.innerHTML.includes('检查输出文件') && el.innerHTML.includes('阶段 2/3'))
+  await refresh(one({ ...multi.tasks[0], current: 1, action: '检查输出文件', auto: true, pct: 50 }))
+  check('T29 局部更新百分比与条宽一致', nodes['.dpg-pct'].textContent === '50%' && nodes['.dpg-fill'].style.width === '50%')
+  delete el.querySelector
+} finally { Date.now = originalNow }
+
+const reported = { ...multi.tasks[1], reportedStart: now - 50000 }
+await refresh(one(reported))
+click('dpg-btn dpg-dismiss')
+fetchQueue = [one({ ...reported, id: 'file:session-m2', startedAt: reported.reportedStart, reportedStart: undefined })]
+el = applyFresh()
+await tick()
+check('T30 关闭后重载只剩时间不同的原始上报也不反弹', el.className.includes('dpg-idle'))
+await refresh(one({ ...reported, startedAt: now + 60000, reportedStart: undefined }))
+check('T30 同会话同标题的新一轮仍然可见', el.innerHTML.includes('dpg-task">第二个任务'))
 
 console.log('\n结果: ' + pass + ' 通过 / ' + fail + ' 失败')
 process.exit(fail > 0 ? 1 : 0)
